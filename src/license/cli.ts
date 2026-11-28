@@ -81,6 +81,7 @@ export async function runStatus(ctx: RunContext): Promise<void> {
   if (checked === "removed") e.notices.push("This machine was removed from your license in your account. Run `ghostrow activate <key>` to add it again.");
   if (checked === "revoked") e.notices.push("This license is no longer active (refunded or revoked).");
   if (checked === "suspended") e.notices.push("This license is paused while a payment dispute is open.");
+  // "expired": resolveEntitlements already explains it, with the renewal link.
   const fresh = readState();
   const lic = fresh ? verifyToken("license", fresh.license, publicKeys()) : null;
   const act = fresh ? verifyToken("activation", fresh.activation, publicKeys()) : null;
@@ -91,6 +92,7 @@ export async function runStatus(ctx: RunContext): Promise<void> {
     lines.push(`seat          ${p.seats === 1 ? "1 seat" : `${p.seats} seats`}, this machine: ${fresh?.machineLabel ?? machineLabel()}`);
     if (fresh?.machines) lines.push(`machines      ${fresh.machines.active} of ${fresh.machines.limit ?? "unlimited"} in use`);
     lines.push(`updates       ${p.updates_until ? `until ${p.updates_until.slice(0, 10)}` : "current version"}`);
+    if (p.expires_at) lines.push(`student       license works until ${p.expires_at.slice(0, 10)}`);
     if (act?.ok) lines.push(`offline until ${act.payload.grace_until.slice(0, 10)} (last check ${fresh!.lastCheck.slice(0, 10)})`);
   }
   lines.push(`modes         ${e.modes.join(", ")}${e.codeAware ? " · code-aware rules" : ""}${e.byok ? " · your own AI key" : ""}${e.ci ? " · CI tokens" : ""}`);

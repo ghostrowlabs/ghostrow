@@ -27,6 +27,8 @@ export const licensePayloadSchema = z.object({
   licensee: z.object({ name: z.string(), company: z.string().optional() }),
   issued_at: iso,
   updates_until: iso.nullable(),
+  /** Term licenses (students): after this date the license gives Free limits. Absent = perpetual. */
+  expires_at: iso.optional(),
 });
 
 export const activationPayloadSchema = z.object({

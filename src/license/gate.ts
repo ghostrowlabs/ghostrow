@@ -34,9 +34,17 @@ async function fromCiToken(token: string): Promise<Entitlements> {
   }
   const v = verifyToken("license", r.data.license, publicKeys());
   if (!v.ok || !v.payload.ci) return freeEntitlements(["GHOSTROW_CI_TOKEN returned a license this build can't verify. Running at Free limits."]);
+  const ended = expiryNotice(v.payload);
+  if (ended) return freeEntitlements([ended]);
   const late = updatesNotice(v.payload);
   if (late) return freeEntitlements([late]);
   return paidEntitlements(v.payload, "ci");
+}
+
+/** Term licenses (students) stop at `expires_at`, whatever the build. */
+export function expiryNotice(p: LicensePayload, now = Date.now()): string | null {
+  if (!p.expires_at || Date.parse(p.expires_at) > now) return null;
+  return `Your student license ended on ${p.expires_at.slice(0, 10)}, so Ghostrow runs at Free limits. Still studying? Renew it free at ghostrow.com/account/students, then run \`ghostrow status\`.`;
 }
 
 export function updatesNotice(p: LicensePayload): string | null {
@@ -66,6 +74,7 @@ async function fromState(state: LicenseState, options: { quiet?: boolean }): Pro
     if (result === "removed") return freeEntitlements(["This machine was removed from your license. Run `ghostrow activate <key>` to add it again."]);
     if (result === "revoked") return freeEntitlements(["This license is no longer active (refunded or revoked). Running at Free limits."]);
     if (result === "suspended") return freeEntitlements(["This license is paused while a payment dispute is open. Running at Free limits."]);
+    if (result === "expired") return freeEntitlements([expiryNotice(license) ?? "Your student license has ended, so Ghostrow runs at Free limits. Still studying? Renew it free at ghostrow.com/account/students."]);
     if (typeof result === "object") {
       license = result.license;
       activation = result.activation;
@@ -80,6 +89,8 @@ async function fromState(state: LicenseState, options: { quiet?: boolean }): Pro
   if (now > Date.parse(activation.expires_at) && !options.quiet) {
     notices.push(`Offline grace period: connect to the internet before ${activation.grace_until.slice(0, 10)} to keep ${license.plan}.`);
   }
+  const ended = expiryNotice(license, now);
+  if (ended) return freeEntitlements([ended]);
   const late = updatesNotice(license);
   if (late) return freeEntitlements([late]);
   return paidEntitlements(license, "license", notices);
@@ -91,7 +102,7 @@ function revoked(state: LicenseState, lid: string): boolean {
   return v.ok && v.payload.revoked.some((r) => r.lid === lid);
 }
 
-type CheckResult = "offline" | "removed" | "revoked" | "suspended" | { license: LicensePayload; activation: ReturnType<typeof parseActivation> & object };
+type CheckResult = "offline" | "removed" | "revoked" | "suspended" | "expired" | { license: LicensePayload; activation: ReturnType<typeof parseActivation> & object };
 
 function parseActivation(token: string) {
   const v = verifyToken("activation", token, publicKeys());
@@ -111,6 +122,8 @@ export async function checkIn(state: LicenseState, timeoutMs = 4_000): Promise<C
       return "revoked";
     }
     if (r.err.error === "license_suspended") return "suspended";
+    // Kept on the machine: renewing the student license makes the next check-in work again.
+    if (r.err.error === "license_expired") return "expired";
     return "offline";
   }
   const lic = verifyToken("license", r.data.license ?? state.license, publicKeys());

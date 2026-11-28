@@ -230,6 +230,21 @@ describe("resolveEntitlements", () => {
     expect((await resolveEntitlements()).plan).toBe("max");
   });
 
+  it("a student license past expires_at gives Free with a renewal notice, even on a current build", async () => {
+    const after = Date.parse(`${RELEASE_DATE}T00:00:00Z`) + 400 * DAY;
+    save(state(authority.license("plus", { updates_until: iso(after), expires_at: iso(Date.now() - DAY) }), authority.activation(LID, fp, "plus")));
+    const e = await resolveEntitlements();
+    expectFree(e);
+    expect(e.notices.join(" ")).toContain("student license ended");
+    expect(e.notices.join(" ")).toContain("ghostrow.com/account/students");
+  });
+
+  it("a student license before expires_at stays paid", async () => {
+    const after = Date.parse(`${RELEASE_DATE}T00:00:00Z`) + 400 * DAY;
+    save(state(authority.license("plus", { updates_until: iso(after), expires_at: iso(Date.now() + 30 * DAY) }), authority.activation(LID, fp, "plus")));
+    expect((await resolveEntitlements()).plan).toBe("plus");
+  });
+
   it("a perpetual license (updates_until null) stays paid", async () => {
     save(state(authority.license("pro", { updates_until: null }), authority.activation(LID, fp, "pro")));
     expect((await resolveEntitlements()).plan).toBe("pro");

@@ -125,6 +125,11 @@ downloads it; nothing is sent. On other plans `extends` is kept and a note says 
 Free works without a key: up to 5 tables and 10,000 rows, on Postgres and SQLite. Plus, Pro and
 Max need a license from https://ghostrow.com. Activate it with `ghostrow activate <key>`.
 
+Students get Plus free for 12 months by verifying a school email at
+https://ghostrow.com/account/students, renewable each year they study. A student license carries
+its end date: after it, Ghostrow runs at Free limits (your data and rules stay as they are), and
+`ghostrow status` shows the date. Renew in the last 30 days, then run `ghostrow status` to pick it up.
+
 ## License
 
 Ghostrow is proprietary software. Use is governed by the End User License Agreement at
