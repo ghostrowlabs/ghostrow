@@ -52,6 +52,24 @@ ghostrow seed --db postgres://localhost/app_test --seed 42 --rows 5000
 | `ghostrow model pull [name]` | Download an on-device model (`gr-col-1` by default, or `gr-rules-1`) and verify its signature. |
 | `ghostrow model status` / `model remove [name]` | Show or delete the installed models. |
 
+## Schemas, validators and locales
+
+`--schema <file|dir>` reads SQL DDL, Prisma, Django models, SQLAlchemy, Laravel migrations,
+**Drizzle** (`pgTable`, `mysqlTable`, `sqliteTable` in `.ts`/`.js`), **TypeORM** entities
+(`@Entity`, `@Column`, relations, `@JoinTable`, `@Unique`, `@Check`) and a **Rails** `db/schema.rb`.
+Files are read as text; nothing is imported or run.
+
+`--code <dir>` (Pro, Max) reads validation rules from Zod, **Yup**, **Joi**, **Valibot**,
+**class-validator**, Pydantic, Django, Laravel and **Rails model validations** (`validates`,
+`validates_*_of`, `enum`): allowed values, length and number limits, formats and patterns.
+
+`--locale <tag>` picks the values for names, cities and regions, streets, phone numbers and
+postcodes: `en-US` (the default international mix, unchanged), `en-GB`, `en-LK`, `si-LK`
+(Sinhala script), `ta-LK` (Tamil script), `en-IN` or `de-DE`. Emails and usernames stay in Latin
+letters. UK numbers use Ofcom's drama ranges. The tag is saved as `locale:` in
+`ghostrow.rules.yaml`, so the same rules file and `--seed` give the same rows; a shared rule pack
+can set it too, and your file wins.
+
 ## The schema model
 
 `ghostrow model pull` downloads `gr-col-1`, a 32 MB int8 encoder fine-tuned to read a column's

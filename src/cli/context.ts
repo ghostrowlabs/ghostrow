@@ -10,6 +10,8 @@ export interface RunContext {
   rules: string;
   /** `--seed <n>`: a deterministic seed. Same seed → same output. */
   seed?: number;
+  /** `--locale <tag>`: the value pack for names, places and phone numbers. Saved to the rules file. */
+  locale?: string;
   quiet: boolean;
   json: boolean;
   /** `--no-model`: use the rule engine only, even when a model is installed. */

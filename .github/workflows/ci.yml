@@ -57,3 +57,31 @@ jobs:
       - run: npx vitest run test/integration/sqlserver.test.ts
         env:
           MSSQL_TEST_URL: mssql://sa:Ghostrow-CI-1@localhost:1433/ghostrow_test
+
+  # Postgres 16 in a container, so the live Postgres tests (test/integration/live.test.ts) run
+  # against a real server as well as PGlite on every push.
+  postgres:
+    name: Postgres 16 (live)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ghostrow
+          POSTGRES_PASSWORD: ghostrow-ci
+          POSTGRES_DB: ghostrow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ghostrow -d ghostrow_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run test/integration/live.test.ts
+        env:
+          PG_TEST_URL: postgres://ghostrow:ghostrow-ci@localhost:5432/ghostrow_test?sslmode=disable

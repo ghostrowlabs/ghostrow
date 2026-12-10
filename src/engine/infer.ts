@@ -29,6 +29,10 @@ export interface Plan {
   rows: Record<string, number>;
   /** Tables whose row count came from a rule pack (not written back to your rules file). */
   packRows?: Record<string, string>;
+  /** Locale tag for value packs (--locale or `locale:` in the rules file); none = the default mix. */
+  locale?: string;
+  /** Set when the locale came from a rule pack, so it isn't copied into your rules file. */
+  localeFromPack?: boolean;
 }
 
 /**

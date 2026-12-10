@@ -9,6 +9,7 @@ import { parseDbUrl, type SampleSet, type SchemaModel } from "../connect/types.j
 import { requireCodeAware, requireDatabase, type Entitlements } from "../entitlements.js";
 import { byokConfig, refineWithByok } from "./byok.js";
 import { infer, type Plan } from "./infer.js";
+import { resolveLocale } from "./domains.js";
 import { mergeRules, readRulesFile } from "./rulesfile.js";
 import { extendsOf, loadPacks, packLabel } from "./rulepacks.js";
 import { refineWithModel } from "../model/classify.js";
@@ -145,10 +146,15 @@ export async function prepare(ctx: RunContext, ent: Entitlements, source: { db?:
       }
     }
     merged = mergeRules(plan, schema, file, packs);
+    if (ctx.locale !== undefined) {
+      merged.plan.locale = resolveLocale(ctx.locale);
+      delete merged.plan.localeFromPack;
+    }
   } catch (e) {
     await connector?.close();
     throw invalidInput(e instanceof Error ? e.message : String(e));
   }
   for (const n of merged.notes) note(ctx, `rules file    ${n}`);
+  if (merged.plan.locale && merged.plan.locale !== "en-US") note(ctx, `locale        ${merged.plan.locale}`);
   return { schema, plan: merged.plan, connector, codeRules, byok, model, ruleModel };
 }

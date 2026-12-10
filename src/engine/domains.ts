@@ -26,6 +26,24 @@ export interface ValueContext {
   values?: (string | number)[];
   /** Values already used in this row (a username can follow the person's name). */
   row: Record<string, unknown>;
+  /** A locale pack from --locale or the rules file; without one, the default international mix. */
+  locale?: D.LocaleData;
+}
+
+/**
+ * The canonical tag for a --locale value (`si_lk` → `si-LK`), or an error naming the supported
+ * ones. en-US is the default international mix.
+ */
+export function resolveLocale(tag: string): string {
+  const t = tag.trim().replace(/_/g, "-").toLowerCase();
+  const hit = D.LOCALE_TAGS.find((x) => x.toLowerCase() === t);
+  if (!hit) throw new Error(`Unknown locale "${tag}". Supported: ${D.LOCALE_TAGS.join(", ")}.`);
+  return hit;
+}
+
+/** The value pack for a canonical tag; undefined for en-US and no locale (the default mix). */
+export function localeData(tag: string | undefined): D.LocaleData | undefined {
+  return tag ? D.LOCALES[tag] : undefined;
 }
 
 const clampLen = (s: string, max?: number) => (max !== undefined && s.length > max ? s.slice(0, Math.max(0, max)) : s);
@@ -42,15 +60,82 @@ function personName(ctx: ValueContext): { first: string; last: string } {
   const rowFirst = Object.entries(ctx.row).find(([k, v]) => typeof v === "string" && /first_?name|given_?name|fname/i.test(k))?.[1] as string | undefined;
   const rowLast = Object.entries(ctx.row).find(([k, v]) => typeof v === "string" && /last_?name|surname|family_?name|lname/i.test(k))?.[1] as string | undefined;
   const rowFull = Object.entries(ctx.row).find(([k, v]) => typeof v === "string" && /^(full_?name|name|display_?name)$/i.test(k))?.[1] as string | undefined;
-  if (rowFirst || rowLast) return { first: rowFirst ?? ctx.rng.pick(D.FIRST_NAMES), last: rowLast ?? ctx.rng.pick(D.LAST_NAMES) };
+  const firsts = ctx.locale?.first ?? D.FIRST_NAMES;
+  const lasts = ctx.locale?.last ?? D.LAST_NAMES;
+  if (rowFirst || rowLast) return { first: rowFirst ?? ctx.rng.pick(firsts), last: rowLast ?? ctx.rng.pick(lasts) };
   if (rowFull && rowFull.includes(" ")) {
     const [f, ...rest] = rowFull.split(" ");
     return { first: f!, last: rest.join(" ") };
   }
-  return { first: ctx.rng.pick(D.FIRST_NAMES), last: ctx.rng.pick(D.LAST_NAMES) };
+  return { first: ctx.rng.pick(firsts), last: ctx.rng.pick(lasts) };
 }
 
 const ascii = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+
+/** A name as ASCII for emails and usernames: names in another script use the pack's Latin spelling. */
+function asciiName(ctx: ValueContext, name: string): string {
+  if (!ctx.locale) return ascii(name);
+  return ascii(name.split(" ").map((w) => ctx.locale!.latin?.[w] ?? w).join("")) || "user";
+}
+
+/* ------------------------------------------------------------------ locale formats */
+
+/** A city of the locale, following a city or region already in the row. */
+function localCity(ctx: ValueContext, L: D.LocaleData): [string, string, string] {
+  const known = Object.values(ctx.row).find((v) => typeof v === "string" && L.cities.some((c) => c[0] === v || c[1] === v));
+  if (typeof known === "string") {
+    const hit = L.cities.filter((c) => c[0] === known || c[1] === known);
+    if (hit.length) return ctx.rng.pick(hit);
+  }
+  return ctx.rng.pick(L.cities);
+}
+
+function localPostcode(rng: Rng, L: D.LocaleData, base: string): string {
+  switch (L.tag) {
+    case "en-GB":
+      return `${base}${rng.int(1, 20)} ${rng.int(1, 9)}${rng.alnum(2, "ABDEFGHJLNPQRSTUWXYZ")}`;
+    case "en-IN":
+      return `${base}${String(rng.int(1, 99)).padStart(3, "0")}`;
+    case "de-DE":
+      return String(Number(base) + rng.int(0, 98)).padStart(5, "0");
+    default:
+      // Sri Lanka: Colombo 1 to 15 are 00100 to 01500; other towns have one code each.
+      return base === "00100" ? String(rng.int(1, 15) * 100).padStart(5, "0") : base;
+  }
+}
+
+function localPhone(rng: Rng, L: D.LocaleData): string {
+  const mobile = rng.chance(0.8);
+  switch (L.country) {
+    case "GB":
+      // Ofcom keeps 07700 900000-900999 and 020 7946 0000-0999 for drama: never a real line.
+      return mobile ? `+44 7700 900${rng.digits(3)}` : `+44 20 7946 0${rng.digits(3)}`;
+    case "IN":
+      return `+91 ${rng.int(6, 9)}${rng.digits(4)} ${rng.digits(5)}`;
+    case "DE":
+      return mobile ? `+49 15${rng.int(1, 9)} ${rng.digits(7)}` : `+49 30 ${rng.digits(7)}`;
+    default:
+      return mobile ? `+94 7${rng.pick([0, 1, 2, 4, 5, 6, 7, 8])} ${rng.digits(3)} ${rng.digits(4)}` : `+94 11 2${rng.digits(2)} ${rng.digits(4)}`;
+  }
+}
+
+function localStreet(rng: Rng, L: D.LocaleData): string {
+  const n = rng.int(1, 420);
+  const street = rng.pick(L.streets);
+  if (L.tag === "en-GB") return `${n} ${street}`;
+  if (L.tag === "de-DE") return `${street} ${n}`;
+  if (L.tag === "en-LK") return `No. ${n}, ${street}`;
+  return `${n}, ${street}`;
+}
+
+function localAddress(ctx: ValueContext, L: D.LocaleData): string {
+  const [city, region, base] = localCity(ctx, L);
+  const street = localStreet(ctx.rng, L);
+  const pc = localPostcode(ctx.rng, L, base);
+  if (L.tag === "de-DE") return `${street}, ${pc} ${city}, ${L.countryName}`;
+  if (L.tag === "en-IN") return `${street}, ${city}, ${region} ${pc}, ${L.countryName}`;
+  return `${street}, ${city} ${pc}, ${L.countryName}`;
+}
 
 function cityRow(ctx: ValueContext): [string, string, string] {
   // Keep city, region and country consistent within a row when the row already has one.
@@ -129,9 +214,10 @@ export function rawValue(meaning: MeaningId, ctx: ValueContext): unknown {
     case "email": {
       const { first, last } = personName(ctx);
       const n = rng.chance(0.4) ? String(rng.int(1, 99)) : "";
-      return `${ascii(first)}.${ascii(last)}${n}@${rng.skewed(D.DOMAINS, 1.2)}`;
+      return `${asciiName(ctx, first)}.${asciiName(ctx, last)}${n}@${rng.skewed(D.DOMAINS, 1.2)}`;
     }
     case "phone": {
+      if (ctx.locale) return localPhone(rng, ctx.locale);
       const style = rng.int(0, 3);
       if (style === 0) return `+94 7${rng.int(0, 8)} ${rng.digits(3)} ${rng.digits(4)}`;
       if (style === 1) return `+1 ${rng.int(201, 989)}-555-${rng.digits(4)}`;
@@ -148,7 +234,7 @@ export function rawValue(meaning: MeaningId, ctx: ValueContext): unknown {
     }
     case "username": {
       const { first, last } = personName(ctx);
-      return `${ascii(first)}${rng.chance(0.5) ? "_" : ""}${ascii(last).slice(0, 4)}${rng.int(1, 999)}`;
+      return `${asciiName(ctx, first)}${rng.chance(0.5) ? "_" : ""}${asciiName(ctx, last).slice(0, 4)}${rng.int(1, 999)}`;
     }
     case "password_hash":
       return `$2b$10$${rng.alnum(53, "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")}`;
@@ -181,21 +267,24 @@ export function rawValue(meaning: MeaningId, ctx: ValueContext): unknown {
     case "national_id":
       return `${rng.alnum(2, "ABCDEFGHJKLMNPQRSTUVWXYZ")}${rng.digits(7)}`;
     case "postal_code":
+      if (ctx.locale) return localPostcode(rng, ctx.locale, localCity(ctx, ctx.locale)[2]);
       return rng.digits(5);
     case "street":
+      if (ctx.locale) return localStreet(rng, ctx.locale);
       return `${rng.int(1, 420)} ${rng.pick(D.STREETS)}`;
     case "address": {
+      if (ctx.locale) return localAddress(ctx, ctx.locale);
       const [city, , cc] = cityRow(ctx);
       return `${rng.int(1, 420)} ${rng.pick(D.STREETS)}, ${city}, ${D.COUNTRIES[cc]}`;
     }
     case "city":
-      return cityRow(ctx)[0];
+      return ctx.locale ? localCity(ctx, ctx.locale)[0] : cityRow(ctx)[0];
     case "region":
-      return cityRow(ctx)[1];
+      return ctx.locale ? localCity(ctx, ctx.locale)[1] : cityRow(ctx)[1];
     case "country":
-      return D.COUNTRIES[cityRow(ctx)[2]];
+      return ctx.locale ? ctx.locale.countryName : D.COUNTRIES[cityRow(ctx)[2]];
     case "country_code":
-      return cityRow(ctx)[2];
+      return ctx.locale ? ctx.locale.country : cityRow(ctx)[2];
     case "currency_code":
       return rng.skewed(D.CURRENCIES, 1.4);
     case "language_code":

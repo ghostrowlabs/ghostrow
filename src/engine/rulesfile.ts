@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { Document, isMap, isScalar, isSeq, parse, parseDocument, type Node } from "yaml";
 import { planChecks } from "./checks.js";
+import { resolveLocale } from "./domains.js";
 import { findColumn, type SchemaModel } from "../connect/types.js";
 import { ENGINE, ENGINE_VERSION, type Plan } from "./infer.js";
 import { MEANINGS, type MeaningId } from "./meanings.js";
@@ -14,6 +15,8 @@ import type { LoadedPack } from "./rulepacks.js";
  *   - `enabled: false` on a rule switches it off
  *   - rules you add (kind: check, with `expr`) are applied and checked
  *   - `rows:` on a table sets its row count
+ *   - `locale:` (en-US, en-GB, en-LK, si-LK, ta-LK, en-IN, de-DE) picks the value pack for names,
+ *     cities, streets, phone numbers and postcodes; --locale overrides it for one run
  * New tables and columns are added; rules for columns that no longer exist are dropped.
  * Comments you add are kept when the file is rewritten (matched by table, column and rule id).
  *
@@ -42,6 +45,7 @@ export interface RulesFile {
   engine?: string;
   source?: string;
   extends?: unknown;
+  locale?: unknown;
   tables?: Record<string, { rows?: number; columns?: Record<string, FileColumn> }>;
   rules?: FileRule[];
 }
@@ -74,12 +78,31 @@ type Origin = { kind: "local" } | { kind: "pack"; label: string };
 /** Apply a rules file's edits onto a freshly inferred plan: each pack in order, then your file. */
 export function mergeRules(plan: Plan, schema: SchemaModel, file: RulesFile | null, packs: { pack: LoadedPack; label: string }[] = []): { plan: Plan; notes: string[] } {
   const notes: string[] = [];
-  for (const { pack, label } of packs) applyFile(plan, schema, pack.file, { kind: "pack", label }, notes);
+  for (const { pack, label } of packs) {
+    if (pack.file.locale !== undefined && pack.file.locale !== null) {
+      plan.locale = fileLocale(pack.file.locale, `rule pack ${label}`);
+      plan.localeFromPack = true;
+    }
+    applyFile(plan, schema, pack.file, { kind: "pack", label }, notes);
+  }
+  if (file?.locale !== undefined && file.locale !== null) {
+    plan.locale = fileLocale(file.locale, "rules file");
+    delete plan.localeFromPack;
+  }
   if (file) applyFile(plan, schema, file, { kind: "local" }, notes);
   if (!file && !packs.length) return { plan, notes };
   plan.rules = plan.rules.filter((r) => ruleColumnsExist(schema, r));
   notes.push(...valuesAgainstChecks(plan));
   return { plan, notes };
+}
+
+/** A `locale:` value as its canonical tag; an unknown one stops the run (rows would silently differ). */
+function fileLocale(value: unknown, where: string): string {
+  try {
+    return resolveLocale(String(value));
+  } catch (e) {
+    throw new Error(`${where}: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 function applyFile(plan: Plan, schema: SchemaModel, file: RulesFile, origin: Origin, notes: string[]): void {
@@ -178,6 +201,7 @@ export function writeRulesFile(path: string, plan: Plan, schema: SchemaModel): v
   const data: RulesFile = {
     engine: `${ENGINE}/${ENGINE_VERSION}`,
     source: schema.source,
+    ...(plan.locale && !plan.localeFromPack ? { locale: plan.locale } : {}),
     ...(keepExtends !== undefined && keepExtends !== null ? { extends: keepExtends } : {}),
     tables: Object.fromEntries(
       schema.tables.map((t) => [

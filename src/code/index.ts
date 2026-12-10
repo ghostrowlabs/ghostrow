@@ -4,10 +4,12 @@ import { callArgs, inside, parseDjango, pyClasses, splitArgs, unquote } from "..
 import { findColumn, type SchemaModel, type TableModel } from "../connect/types.js";
 import type { Plan } from "../engine/infer.js";
 import { words } from "../engine/meanings.js";
+import { readClassValidator, readJoi, readValibot, readYup } from "./js.js";
+import { readRails } from "./rails.js";
 
 /**
- * Code-aware rules (Pro, Max): read validators in application code — Zod, Pydantic, Django
- * and Laravel — and turn them into rules the generator honours: allowed values, length and
+ * Code-aware rules (Pro, Max): read validators in application code — Zod, Yup, Joi, Valibot,
+ * class-validator, Pydantic, Django, Laravel and Rails models — and turn them into rules the generator honours: allowed values, length and
  * numeric limits, formats (email, URL, UUID) and patterns. Read statically; nothing is run.
  */
 
@@ -19,7 +21,7 @@ export interface FieldRule {
   source: string;
 }
 
-const CODE_EXT = /\.(ts|tsx|js|mjs|cjs|py|php)$/;
+const CODE_EXT = /\.(ts|tsx|js|mjs|cjs|mts|cts|py|php|rb)$/;
 const SKIP = new Set(["node_modules", ".git", "dist", "build", ".next", "vendor", "venv", ".venv", "__pycache__", "coverage", "migrations", "target"]);
 
 export function scanCode(dir: string): FieldRule[] {
@@ -33,7 +35,14 @@ export function scanCode(dir: string): FieldRule[] {
       else if (CODE_EXT.test(e.name) && statSync(p).size < 2_000_000) {
         const src = readFileSync(p, "utf8");
         const rel = relative(process.cwd(), p).replace(/\\/g, "/");
-        if (/\.(ts|tsx|js|mjs|cjs)$/.test(e.name) && /\bz\.object\(/.test(src)) rules.push(...readZod(src, rel));
+        if (/\.(ts|tsx|js|mjs|cjs|mts|cts)$/.test(e.name)) {
+          if (/\bz\.object\(/.test(src)) rules.push(...readZod(src, rel));
+          if (/['"]yup['"]/.test(src)) rules.push(...readYup(src, rel));
+          if (/['"](joi|@hapi\/joi)['"]|\bJoi\./.test(src)) rules.push(...readJoi(src, rel));
+          if (/['"]valibot['"]/.test(src)) rules.push(...readValibot(src, rel));
+          if (/['"]class-validator['"]/.test(src)) rules.push(...readClassValidator(src, rel));
+        }
+        if (e.name.endsWith(".rb") && /<\s*(ApplicationRecord|ActiveRecord::Base|\w+Record)\b/.test(src)) rules.push(...readRails(src, rel));
         if (e.name.endsWith(".py") && /BaseModel|pydantic/.test(src)) rules.push(...readPydantic(src, rel));
         if (e.name.endsWith(".py") && /models\.Model/.test(src)) rules.push(...readDjango(src, rel));
         if (e.name.endsWith(".php") && /=>\s*['"[]/.test(src) && /(validate|rules)\s*\(/.test(src)) rules.push(...readLaravel(src, rel));

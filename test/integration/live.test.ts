@@ -4,13 +4,16 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
+import pg from "pg";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { testAuthority } from "../helpers/license.js";
 
 /**
- * Live databases, end to end through the CLI entry point: Postgres (PGlite, real Postgres
- * compiled to WebAssembly, behind a local socket) and SQLite files.
+ * Live databases, end to end through the CLI entry point: Postgres and SQLite files.
+ * Postgres is PGlite (real Postgres compiled to WebAssembly, behind a local socket) unless
+ * PG_TEST_URL points at a server; CI runs these tests against a Postgres 16 service too.
+ * The database in PG_TEST_URL is wiped: its public schema is dropped and recreated.
  */
 
 const authority = testAuthority();
@@ -48,24 +51,39 @@ function activate(plan: "plus" | "pro" | "max") {
   writeState({ license: lic, activation: authority.activation(lid, machineFingerprint(), plan), machineId: "m", machineLabel: "test", activatedAt: new Date().toISOString(), lastCheck: new Date().toISOString() });
 }
 
-describe("Postgres (PGlite)", () => {
-  let db: PGlite;
-  let server: PGLiteSocketServer;
+const PG_TEST_URL = process.env.PG_TEST_URL;
+
+describe(PG_TEST_URL ? "Postgres (server from PG_TEST_URL)" : "Postgres (PGlite)", () => {
+  let db: { query<T>(sql: string): Promise<{ rows: T[] }> };
+  let pglite: PGlite | undefined;
+  let client: pg.Client | undefined;
+  let server: PGLiteSocketServer | undefined;
   let url: string;
 
   beforeAll(async () => {
-    db = await PGlite.create();
-    await db.exec(SHOP);
-    const port = 54_000 + Math.floor(Math.random() * 900);
-    server = new PGLiteSocketServer({ db, port, host: "127.0.0.1" });
-    await server.start();
-    url = `postgres://postgres:postgres@127.0.0.1:${port}/postgres?sslmode=disable`;
+    if (PG_TEST_URL) {
+      client = new pg.Client({ connectionString: PG_TEST_URL });
+      await client.connect();
+      await client.query("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
+      await client.query(SHOP);
+      db = client;
+      url = PG_TEST_URL;
+    } else {
+      pglite = await PGlite.create();
+      await pglite.exec(SHOP);
+      db = pglite;
+      const port = 54_000 + Math.floor(Math.random() * 900);
+      server = new PGLiteSocketServer({ db: pglite, port, host: "127.0.0.1" });
+      await server.start();
+      url = `postgres://postgres:postgres@127.0.0.1:${port}/postgres?sslmode=disable`;
+    }
     activate("max");
   }, 60_000);
 
   afterAll(async () => {
     await server?.stop();
-    await db?.close();
+    await pglite?.close();
+    await client?.end();
   });
 
   const count = async (t: string) => Number((await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${t}`)).rows[0]!.n);

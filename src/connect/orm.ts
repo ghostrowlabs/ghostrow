@@ -1,8 +1,9 @@
 import { applyMapped, mapSqlType } from "./typemap.js";
-import { normalizeTable, type ColumnModel, type ForeignKey, type TableModel } from "./types.js";
+import { normalizeTable, type ColumnModel, type DbKind, type ForeignKey, type TableModel } from "./types.js";
 
 /**
- * ORM model readers: Prisma schema, Django models, SQLAlchemy models and Laravel migrations.
+ * ORM model readers: Prisma schema, Django models, SQLAlchemy models, Laravel migrations,
+ * Drizzle schemas, TypeORM entities and Rails db/schema.rb.
  * Each reads the source text statically (nothing is imported or executed) and produces the
  * same TableModel a live database would.
  */
@@ -37,7 +38,7 @@ export function splitArgs(s: string): string[] {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if (ch === "'" || ch === '"' || ch === "`") {
       quote = ch;
       cur += ch;
       continue;
@@ -53,8 +54,10 @@ export function splitArgs(s: string): string[] {
   return out;
 }
 
-/** The text between the parenthesis at `open` and its match. */
+/** The text between the bracket at `open` ((, [ or {) and its match. */
 export function inside(s: string, open: number): { text: string; end: number } {
+  const o = s[open] === "{" || s[open] === "[" ? s[open]! : "(";
+  const c = o === "{" ? "}" : o === "[" ? "]" : ")";
   let depth = 0;
   let quote: string | null = null;
   for (let i = open; i < s.length; i++) {
@@ -64,9 +67,9 @@ export function inside(s: string, open: number): { text: string; end: number } {
       else if (ch === quote) quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') quote = ch;
-    else if (ch === "(") depth++;
-    else if (ch === ")") {
+    if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+    else if (ch === o) depth++;
+    else if (ch === c) {
       depth--;
       if (depth === 0) return { text: s.slice(open + 1, i), end: i };
     }
@@ -675,6 +678,802 @@ function laravelStatement(stmt: string, t: TableModel): void {
     default: {
       const map = LARAVEL_TYPES[first.fn];
       if (map && a[0]) add(a[0], map(a));
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ TypeScript helpers */
+
+/** Remove // and /* *\/ comments from TS/JS source; strings, template literals and regex literals are kept. */
+export function stripJsComments(src: string): string {
+  let out = "";
+  let quote: string | null = null;
+  let prev = ""; // last non-space character outside strings and comments
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (quote) {
+      out += ch;
+      if (ch === "\\") {
+        out += src[++i] ?? "";
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      out += ch;
+      prev = ch;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end < 0 ? src.length : end + 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && (prev === "" || "(,=:[!&|?{};".includes(prev))) {
+      // A regex literal: copy it whole so quotes inside it don't open a string.
+      let j = i + 1;
+      let cls = false;
+      while (j < src.length && src[j] !== "\n") {
+        const c = src[j]!;
+        if (c === "\\") j++;
+        else if (c === "[") cls = true;
+        else if (c === "]") cls = false;
+        else if (c === "/" && !cls) break;
+        j++;
+      }
+      while (j + 1 < src.length && /[a-z]/.test(src[j + 1]!)) j++;
+      out += src.slice(i, j + 1);
+      i = j;
+      prev = "/";
+      continue;
+    }
+    out += ch;
+    if (!/\s/.test(ch)) prev = ch;
+  }
+  return out;
+}
+
+export interface Call {
+  fn: string;
+  args: string;
+}
+
+/** The calls of a method chain at its top level: `a.b(x).c<T>(y)` → b(x), c(y). Arguments are not searched. */
+export function callChain(expr: string): Call[] {
+  const out: Call[] = [];
+  const re = /([A-Za-z_$][\w$]*)\s*(?:<(?:[^<>()]|<[^<>()]*>)*>)?\s*\(/g;
+  let i = 0;
+  while (i < expr.length) {
+    re.lastIndex = i;
+    const m = re.exec(expr);
+    if (!m) break;
+    const { text, end } = inside(expr, m.index + m[0].length - 1);
+    out.push({ fn: m[1]!, args: text });
+    i = end + 1;
+  }
+  return out;
+}
+
+/** Every call in an expression, nested ones included, in source order. */
+export function allCalls(expr: string): Call[] {
+  const out: Call[] = [];
+  for (const m of expr.matchAll(/([A-Za-z_$][\w$]*)\s*(?:<(?:[^<>()]|<[^<>()]*>)*>)?\s*\(/g)) {
+    out.push({ fn: m[1]!, args: inside(expr, m.index! + m[0].length - 1).text });
+  }
+  return out;
+}
+
+/** TypeScript enums: `enum Role { Admin = "admin", User }` → values ["admin", "User"→index]. */
+export function tsEnums(src: string): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const m of stripJsComments(src).matchAll(/\benum\s+([\w$]+)\s*\{([^}]*)\}/g)) {
+    let next = 0;
+    const values: string[] = [];
+    for (const member of splitArgs(m[2]!)) {
+      const em = /^["']?([\w$]+)["']?\s*(?:=\s*([\s\S]+))?$/.exec(member);
+      if (!em) continue;
+      const init = em[2]?.trim();
+      const str = unquote(init);
+      if (str !== undefined) values.push(str);
+      else if (init !== undefined && /^-?\d+$/.test(init)) {
+        next = Number(init) + 1;
+        values.push(init);
+      } else values.push(String(next++));
+    }
+    out.set(m[1]!, values);
+  }
+  return out;
+}
+
+/** Class-level and member-level decorators of a TypeScript class. */
+export interface TsDecorator {
+  name: string;
+  args: string;
+}
+export interface TsMember {
+  name: string;
+  optional: boolean;
+  type: string;
+  decorators: TsDecorator[];
+}
+export interface TsClass {
+  name: string;
+  extendsName?: string;
+  decorators: TsDecorator[];
+  members: TsMember[];
+}
+
+/** Index of the first stop character at bracket depth 0 (or the end), respecting strings. */
+function skipExpr(s: string, i: number, stops: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (; i < s.length; i++) {
+    const ch = s[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (depth === 0 && stops.includes(ch)) return i;
+    if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+    else if ("([{".includes(ch)) depth++;
+    else if (")]}".includes(ch)) depth--;
+    if (depth < 0) return i;
+  }
+  return s.length;
+}
+
+/** Decorators written just before `pos` (read backwards: `@A() @B({ ... }) export class X`). */
+function decoratorsBefore(s: string, pos: number): TsDecorator[] {
+  const out: TsDecorator[] = [];
+  let i = pos;
+  const back = () => {
+    while (i > 0 && /\s/.test(s[i - 1]!)) i--;
+  };
+  for (;;) {
+    back();
+    const kw = /(?:export|default|abstract|declare)$/.exec(s.slice(Math.max(0, i - 8), i));
+    if (kw && !/[\w$]/.test(s[i - kw[0].length - 1] ?? "")) {
+      i -= kw[0].length;
+      continue;
+    }
+    let args = "";
+    if (s[i - 1] === ")") {
+      let depth = 0;
+      let j = i - 1;
+      for (; j >= 0; j--) {
+        if (s[j] === ")") depth++;
+        else if (s[j] === "(") {
+          depth--;
+          if (depth === 0) break;
+        }
+      }
+      if (j < 0) break;
+      args = s.slice(j + 1, i - 1);
+      i = j;
+      back();
+    }
+    const nm = /@([\w$.]+)$/.exec(s.slice(Math.max(0, i - 80), i));
+    if (!nm) break;
+    out.unshift({ name: nm[1]!.split(".").pop()!, args });
+    i -= nm[0].length;
+  }
+  return out;
+}
+
+function classMembers(body: string): TsMember[] {
+  const out: TsMember[] = [];
+  const n = body.length;
+  let i = 0;
+  const ws = () => {
+    while (i < n && /\s/.test(body[i]!)) i++;
+  };
+  const dec = /@([\w$.]+)\s*/y;
+  const head = /(?:(?:public|private|protected|readonly|declare|static|override|abstract|accessor)\s+)*([\w$]+)\s*([?!])?\s*/y;
+  while (i < n) {
+    ws();
+    if (i >= n) break;
+    const decorators: TsDecorator[] = [];
+    while (body[i] === "@") {
+      dec.lastIndex = i;
+      const d = dec.exec(body);
+      if (!d) break;
+      i = dec.lastIndex;
+      let args = "";
+      if (body[i] === "(") {
+        const x = inside(body, i);
+        args = x.text;
+        i = x.end + 1;
+      }
+      decorators.push({ name: d[1]!.split(".").pop()!, args });
+      ws();
+    }
+    head.lastIndex = i;
+    const h = head.exec(body);
+    if (!h) {
+      const stop = skipExpr(body, i, ";\n");
+      i = stop === i ? i + 1 : stop + 1;
+      continue;
+    }
+    i = head.lastIndex;
+    const ch = body[i];
+    if (ch === "(" || ch === "<") {
+      // A method or constructor: skip its parameters, return type and body.
+      i = skipExpr(body, i, "(");
+      i = inside(body, i).end + 1;
+      const stop = skipExpr(body, i, "{;\n");
+      i = body[stop] === "{" ? inside(body, stop).end + 1 : stop + 1;
+      continue;
+    }
+    if (ch !== undefined && /[\w$]/.test(ch)) continue; // `get x()`, `async x()`: read the name next
+    let type = "";
+    if (ch === ":") {
+      const start = i + 1;
+      i = skipExpr(body, start, ";=\n");
+      type = body.slice(start, i).trim();
+    }
+    if (body[i] === "=") i = skipExpr(body, i + 1, ";\n");
+    if (body[i] === ";" || body[i] === "\n") i++;
+    if (decorators.length || type) out.push({ name: h[1]!, optional: h[2] === "?", type, decorators });
+  }
+  return out;
+}
+
+/** Classes in a TS/JS file with their decorators and property members (methods are skipped). */
+export function tsClasses(src: string): TsClass[] {
+  const code = stripJsComments(src);
+  const out: TsClass[] = [];
+  for (const m of code.matchAll(/\bclass\s+([\w$]+)(?:\s*<[^{]*?>)?((?:\s+(?:extends|implements)\s+[^{]+)?)\s*\{/g)) {
+    const open = m.index! + m[0].length - 1;
+    const ext = /extends\s+([\w$.]+)/.exec(m[2] ?? "")?.[1];
+    out.push({ name: m[1]!, ...(ext ? { extendsName: ext.split(".").pop()! } : {}), decorators: decoratorsBefore(code, m.index!), members: classMembers(inside(code, open).text) });
+  }
+  return out;
+}
+
+/** The value of `key:` in a JS object literal's text (top level only). */
+export function objProp(text: string, key: string): string | undefined {
+  const body = text.trim().startsWith("{") ? inside(text.trim(), 0).text : text;
+  for (const part of splitArgs(body)) {
+    const m = /^["']?([\w$]+)["']?\s*:\s*([\s\S]*)$/.exec(part);
+    if (m && m[1] === key) return m[2]!.trim();
+  }
+  return undefined;
+}
+
+const numOf = (s: string | undefined) => (s !== undefined && /^\d+$/.test(s.trim()) ? s.trim() : undefined);
+
+/* ------------------------------------------------------------------ Drizzle */
+
+const DRIZZLE_TYPES: Record<string, string> = {
+  serial: "serial",
+  bigserial: "bigserial",
+  smallserial: "smallserial",
+  integer: "integer",
+  int: "integer",
+  smallint: "smallint",
+  tinyint: "tinyint",
+  mediumint: "mediumint",
+  bigint: "bigint",
+  real: "real",
+  doublePrecision: "double precision",
+  double: "double",
+  float: "float",
+  numeric: "numeric",
+  decimal: "decimal",
+  text: "text",
+  tinytext: "tinytext",
+  mediumtext: "mediumtext",
+  longtext: "longtext",
+  varchar: "varchar",
+  char: "char",
+  boolean: "boolean",
+  date: "date",
+  time: "time",
+  timestamp: "timestamp",
+  datetime: "datetime",
+  year: "year",
+  interval: "interval",
+  uuid: "uuid",
+  json: "json",
+  jsonb: "jsonb",
+  inet: "inet",
+  cidr: "cidr",
+  macaddr: "macaddr",
+  blob: "blob",
+  binary: "binary",
+  varbinary: "varbinary",
+  bytea: "bytea",
+};
+
+const DRIZZLE_TABLE = /(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:(?:[\w$]+\s*\.\s*)?(pgTable|mysqlTable|sqliteTable)|[\w$]+\s*\.\s*table)\s*(?:<[^>]*>)?\s*\(/g;
+
+/** The database a Drizzle schema file is written for. */
+export function drizzleDialect(src: string): DbKind {
+  if (/\bmysqlTable\s*\(/.test(src)) return "mysql";
+  if (/\bsqliteTable\s*\(/.test(src)) return "sqlite";
+  return "postgres";
+}
+
+interface DrizzleDraft {
+  varName: string;
+  table: TableModel;
+  /** Property key → column name. */
+  keys: Map<string, string>;
+  refs: { column: string; target: string; key: string }[];
+  extras: string;
+}
+
+/** Drizzle ORM schemas: pgTable / mysqlTable / sqliteTable (and pgSchema(...).table) calls in TS or JS. */
+export function parseDrizzle(src: string): TableModel[] {
+  const code = stripJsComments(src);
+  const enums = new Map<string, string[]>();
+  for (const m of code.matchAll(/(?:const|let|var)\s+([\w$]+)\s*=\s*(?:[\w$]+\s*\.\s*)?(?:pgEnum|mysqlEnum|enum)\s*\(/g)) {
+    const arr = splitArgs(inside(code, m.index! + m[0].length - 1).text)[1];
+    if (arr) enums.set(m[1]!, stringsIn(arr));
+  }
+  const drafts: DrizzleDraft[] = [];
+  for (const m of code.matchAll(DRIZZLE_TABLE)) {
+    const fn = m[2] ?? "pgTable";
+    const dialect: DbKind = fn.startsWith("mysql") ? "mysql" : fn.startsWith("sqlite") ? "sqlite" : "postgres";
+    const args = splitArgs(inside(code, m.index! + m[0].length - 1).text);
+    const name = unquote(args[0]);
+    const colsSrc = args[1] ?? "";
+    const brace = colsSrc.indexOf("{");
+    if (!name || brace < 0) continue;
+    const d: DrizzleDraft = { varName: m[1]!, table: { name, columns: [], primaryKey: [], foreignKeys: [], uniques: [], checks: [] }, keys: new Map(), refs: [], extras: args[2] ?? "" };
+    for (const prop of splitArgs(inside(colsSrc, brace).text)) {
+      const pm = /^["']?([\w$]+)["']?\s*:\s*([\s\S]+)$/.exec(prop);
+      if (!pm) continue;
+      const c = drizzleColumn(pm[1]!, pm[2]!, dialect, enums, d);
+      if (!c) continue;
+      d.keys.set(pm[1]!, c.name);
+      d.table.columns.push(c);
+    }
+    drafts.push(d);
+  }
+  for (const d of drafts) {
+    const t = d.table;
+    const colsIn = (s: string) => [...s.matchAll(/[\w$]+\s*\.\s*([\w$]+)/g)].map((x) => d.keys.get(x[1]!) ?? x[1]!);
+    for (const r of d.refs) {
+      const target = drafts.find((x) => x.varName === r.target);
+      t.foreignKeys.push({ columns: [r.column], refTable: target?.table.name ?? r.target, refColumns: [target?.keys.get(r.key) ?? r.key] });
+    }
+    const ex = d.extras;
+    for (const u of ex.matchAll(/\b(?:unique|uniqueIndex)\s*\([^)]*\)\s*\.\s*on\s*\(/g)) t.uniques.push(colsIn(inside(ex, u.index! + u[0].length - 1).text));
+    for (const call of allCalls(ex)) {
+      if (call.fn === "primaryKey") {
+        const cols = objProp(call.args, "columns") ?? call.args;
+        t.primaryKey = colsIn(cols);
+      } else if (call.fn === "foreignKey") {
+        const cols = colsIn(objProp(call.args, "columns") ?? "");
+        const foreign = objProp(call.args, "foreignColumns") ?? "";
+        const fm = [...foreign.matchAll(/([\w$]+)\s*\.\s*([\w$]+)/g)];
+        const target = drafts.find((x) => x.varName === fm[0]?.[1]);
+        if (cols.length && fm.length) t.foreignKeys.push({ columns: cols, refTable: target?.table.name ?? fm[0]![1]!, refColumns: fm.map((x) => target?.keys.get(x[2]!) ?? x[2]!) });
+      } else if (call.fn === "check") {
+        const expr = splitArgs(call.args)[1];
+        const sql = expr && /sql\s*`([\s\S]*)`/.exec(expr)?.[1];
+        if (sql) t.checks.push(sql.replace(/\$\{\s*[\w$]+\s*\.\s*([\w$]+)\s*\}/g, (_, k: string) => d.keys.get(k) ?? k).trim());
+      }
+    }
+  }
+  return drafts.map((d) => normalizeTable(d.table));
+}
+
+function drizzleColumn(key: string, expr: string, dialect: DbKind, enums: Map<string, string[]>, d: DrizzleDraft): ColumnModel | null {
+  const calls = callChain(expr);
+  const first = calls[0];
+  if (!first) return null;
+  const fa = splitArgs(first.args);
+  const name = unquote(fa[0]) ?? key;
+  const opts = fa.find((a) => a.startsWith("{")) ?? "";
+  const opt = (k: string) => (opts ? objProp(opts, k) : undefined);
+  const mode = unquote(opt("mode"));
+  const inlineEnum = opt("enum");
+  const enumValues = enums.get(first.fn) ?? (first.fn === "mysqlEnum" ? stringsIn(fa[1] ?? "") : inlineEnum?.startsWith("[") ? stringsIn(inlineEnum) : undefined);
+  const c = col(name, first.fn);
+  if (enumValues?.length) {
+    c.type = "enum";
+    c.enumValues = enumValues;
+  } else {
+    let sql = DRIZZLE_TYPES[first.fn];
+    // An enum or custom type defined in another file: keep the column as text.
+    if (!sql) {
+      if (fa[0] === undefined || unquote(fa[0]) === undefined) {
+        if (calls.length < 2) return null;
+      }
+      sql = "text";
+    }
+    if (dialect === "mysql" && first.fn === "serial") sql = "bigserial";
+    if (dialect === "sqlite" && first.fn === "integer" && mode === "boolean") sql = "boolean";
+    if (dialect === "sqlite" && first.fn === "integer" && /^timestamp/.test(mode ?? "")) sql = "timestamp";
+    if (dialect === "sqlite" && (first.fn === "text" || first.fn === "blob") && mode === "json") sql = "json";
+    const targs = sql === "varchar" || sql === "char" ? [numOf(opt("length"))].filter((x): x is string => !!x) : sql === "numeric" || sql === "decimal" ? [numOf(opt("precision")), numOf(opt("scale"))].filter((x): x is string => !!x) : [];
+    c.rawType = targs.length ? `${sql}(${targs.join(",")})` : sql;
+    applyMapped(c, mapSqlType(sql, targs));
+  }
+  for (const call of calls.slice(1)) {
+    switch (call.fn) {
+      case "notNull":
+        c.nullable = false;
+        break;
+      case "primaryKey":
+        c.primaryKey = true;
+        c.nullable = false;
+        if (/autoIncrement\s*:\s*true/.test(call.args)) c.autoIncrement = true;
+        break;
+      case "unique":
+        c.unique = true;
+        break;
+      case "autoincrement":
+      case "generatedAlwaysAsIdentity":
+      case "generatedByDefaultAsIdentity":
+        c.autoIncrement = true;
+        break;
+      case "default":
+        c.defaultValue = call.args.trim();
+        break;
+      case "defaultNow":
+        c.defaultValue = "now()";
+        break;
+      case "defaultRandom":
+        c.defaultValue = "gen_random_uuid()";
+        break;
+      case "generatedAlwaysAs":
+        c.defaultValue = `generated:${call.args.trim()}`;
+        break;
+      case "references": {
+        const target = /=>\s*\(?\s*([\w$]+)\s*\.\s*([\w$]+)/.exec(call.args);
+        if (target) d.refs.push({ column: c.name, target: target[1]!, key: target[2]! });
+        break;
+      }
+    }
+  }
+  return c;
+}
+
+/* ------------------------------------------------------------------ TypeORM */
+
+/** TypeORM's DefaultNamingStrategy helpers. */
+const snakeCase = (s: string) => s.replace(/(?:([a-z])([A-Z]))|(?:((?!^)[A-Z])([a-z]))/g, "$1_$3$2$4").toLowerCase();
+const camelCase = (s: string) => s.replace(/^([A-Z])|[\s\-_](\w)/g, (_m, p1: string | undefined, p2: string | undefined) => (p2 ? p2.toUpperCase() : p1!.toLowerCase()));
+
+const TYPEORM_COLUMNS = new Set(["Column", "PrimaryColumn", "PrimaryGeneratedColumn", "CreateDateColumn", "UpdateDateColumn", "DeleteDateColumn", "VersionColumn", "ObjectIdColumn"]);
+
+function tsTypeToSql(type: string): string {
+  const t = type.replace(/\|\s*null|\|\s*undefined|null\s*\||undefined\s*\|/g, "").trim();
+  if (/^number$/.test(t)) return "integer";
+  if (/^bigint$/.test(t)) return "bigint";
+  if (/^boolean$/.test(t)) return "boolean";
+  if (/^Date$/.test(t)) return "timestamp";
+  if (/^Buffer$/.test(t)) return "bytea";
+  if (/^(object|Record<|\{)/.test(t)) return "json";
+  return "varchar(255)";
+}
+
+/** TypeORM entities: @Entity classes with @Column, @PrimaryGeneratedColumn, relations, @Unique, @Index and @Check. */
+export function parseTypeOrm(src: string): TableModel[] {
+  const classes = tsClasses(src);
+  const enums = tsEnums(src);
+  const entityOf = (cls: TsClass | undefined) => cls?.decorators.find((d) => d.name === "Entity");
+  const tableOf = (name: string) => {
+    const e = entityOf(classes.find((c) => c.name === name));
+    if (!e) return snakeCase(name);
+    const a = splitArgs(e.args);
+    return unquote(a[0]) ?? unquote(a[0]?.startsWith("{") ? objProp(a[0], "name") : undefined) ?? snakeCase(name);
+  };
+  const membersOf = (cls: TsClass, depth = 0): TsMember[] => {
+    const base = cls.extendsName && depth < 5 ? classes.find((c) => c.name === cls.extendsName) : undefined;
+    return [...(base ? membersOf(base, depth + 1) : []), ...cls.members];
+  };
+  const tables: TableModel[] = [];
+  const pendingFks: { t: TableModel; column: ColumnModel; target: string; refColumn: string }[] = [];
+  for (const cls of classes) {
+    if (!entityOf(cls)) continue;
+    const t: TableModel = { name: tableOf(cls.name), columns: [], primaryKey: [], foreignKeys: [], uniques: [], checks: [] };
+    const propColumn = new Map<string, string>();
+    for (const m of membersOf(cls)) {
+      const dec = (n: string) => m.decorators.find((d) => d.name === n);
+      const cd = m.decorators.find((d) => TYPEORM_COLUMNS.has(d.name));
+      if (cd) {
+        const a = splitArgs(cd.args);
+        const opts = a.find((x) => x.startsWith("{")) ?? "";
+        const o = (k: string) => (opts ? objProp(opts, k) : undefined);
+        const name = unquote(o("name")) ?? m.name;
+        let sql = unquote(a.find((x) => /^['"]/.test(x))) ?? unquote(o("type"));
+        const c = col(name, sql ?? m.type);
+        const enumExpr = o("enum");
+        const enumValues = enumExpr ? (enumExpr.startsWith("[") ? stringsIn(enumExpr) : enums.get(enumExpr.split(".").pop()!)) : sql === undefined ? enums.get(m.type.replace(/\s*\|\s*null/, "").trim()) : undefined;
+        if (cd.name === "PrimaryGeneratedColumn") sql = sql === "uuid" ? "uuid" : "integer";
+        else if (cd.name === "CreateDateColumn" || cd.name === "UpdateDateColumn" || cd.name === "DeleteDateColumn") sql ??= "timestamp";
+        else if (cd.name === "VersionColumn") sql ??= "integer";
+        if (enumValues?.length && (sql === undefined || /enum/.test(sql))) {
+          c.type = "enum";
+          c.enumValues = enumValues;
+          c.rawType = "enum";
+        } else {
+          sql ??= tsTypeToSql(m.type);
+          const base = sql.replace(/\(.*$/, "");
+          const targs = [numOf(o("length")), numOf(o("precision")), numOf(o("scale"))].filter((x): x is string => !!x);
+          const inline = /\(([^)]*)\)/.exec(sql)?.[1]?.split(",").map((x) => x.trim()) ?? [];
+          const args = targs.length ? targs : inline;
+          c.rawType = args.length ? `${base}(${args.join(",")})` : base;
+          applyMapped(c, mapSqlType(base === "simple-json" ? "json" : base === "simple-array" ? "text" : base, args));
+        }
+        c.nullable = truthy(o("nullable")) || cd.name === "DeleteDateColumn";
+        if (truthy(o("unique")) || /unique\s*:\s*true/.test(dec("Index")?.args ?? "")) c.unique = true;
+        if (cd.name === "PrimaryColumn" || cd.name === "PrimaryGeneratedColumn" || truthy(o("primary"))) {
+          c.primaryKey = true;
+          c.nullable = false;
+          if (cd.name === "PrimaryGeneratedColumn" && c.type === "integer") c.autoIncrement = true;
+          if (cd.name === "PrimaryGeneratedColumn" && c.type === "uuid") c.defaultValue = "uuid_generate_v4()";
+        }
+        const def = o("default");
+        if (def !== undefined) c.defaultValue = unquote(def) ?? def;
+        if (o("asExpression") !== undefined) c.defaultValue = `generated:${unquote(o("asExpression")) ?? ""}`;
+        propColumn.set(m.name, name);
+        t.columns.push(c);
+        continue;
+      }
+      const rel = dec("ManyToOne") ?? (dec("JoinColumn") ? dec("OneToOne") : undefined);
+      if (rel) {
+        const ra = splitArgs(rel.args);
+        const target = /=>\s*([\w$]+)/.exec(ra[0] ?? "")?.[1] ?? unquote(ra[0]);
+        if (!target) continue;
+        const jc = dec("JoinColumn")?.args ?? "";
+        const jcObj = jc.trim().startsWith("[") ? jc.trim().slice(1) : jc;
+        const refColumn = unquote(objProp(jcObj, "referencedColumnName")) ?? "id";
+        const name = unquote(objProp(jcObj, "name")) ?? camelCase(`${m.name}_${refColumn}`);
+        const relOpts = ra.find((x) => x.startsWith("{")) ?? "";
+        const existing = t.columns.find((x) => x.name === name);
+        const c = existing ?? col(name, "integer", { type: "integer", intBytes: 4 });
+        if (!existing) {
+          c.nullable = relOpts ? objProp(relOpts, "nullable") !== "false" : true;
+          if (rel.name === "OneToOne") c.unique = true;
+          t.columns.push(c);
+        }
+        pendingFks.push({ t, column: c, target, refColumn });
+        continue;
+      }
+      const mm = dec("ManyToMany");
+      const jt = dec("JoinTable");
+      if (mm && jt) {
+        const target = /=>\s*([\w$]+)/.exec(splitArgs(mm.args)[0] ?? "")?.[1];
+        if (!target) continue;
+        const targetTable = tableOf(target);
+        const name = unquote(objProp(jt.args, "name")) ?? snakeCase(`${t.name}_${m.name}_${targetTable}`);
+        const left = unquote(objProp(objProp(jt.args, "joinColumn") ?? "", "name")) ?? camelCase(`${t.name}_id`);
+        const right = unquote(objProp(objProp(jt.args, "inverseJoinColumn") ?? "", "name")) ?? camelCase(`${targetTable}_id`);
+        tables.push(
+          normalizeTable({
+            name,
+            columns: [col(left, "integer", { type: "integer", intBytes: 4, nullable: false }), col(right, "integer", { type: "integer", intBytes: 4, nullable: false })],
+            primaryKey: [left, right],
+            foreignKeys: [
+              { columns: [left], refTable: t.name, refColumns: ["id"] },
+              { columns: [right], refTable: targetTable, refColumns: ["id"] },
+            ],
+            uniques: [],
+            checks: [],
+          }),
+        );
+      }
+    }
+    const colName = (p: string) => propColumn.get(p) ?? p;
+    for (const d of cls.decorators) {
+      if (d.name === "Unique" || (d.name === "Index" && /unique\s*:\s*true/.test(d.args))) {
+        const arr = splitArgs(d.args).find((x) => x.startsWith("["));
+        if (arr) t.uniques.push(stringsIn(arr).map(colName));
+      } else if (d.name === "Check") {
+        const a = splitArgs(d.args);
+        const expr = unquote(a[a.length - 1]) ?? /^`([\s\S]*)`$/.exec(a[a.length - 1] ?? "")?.[1];
+        if (expr) t.checks.push(expr.replace(/"(\w+)"/g, "$1"));
+      }
+    }
+    tables.push(t);
+  }
+  for (const f of pendingFks) {
+    const target = tables.find((x) => x.name === tableOf(f.target));
+    const ref = target?.columns.find((c) => c.name === f.refColumn);
+    if (ref && ref.type !== f.column.type && !f.column.rawType.startsWith("enum")) {
+      f.column.type = ref.type;
+      f.column.rawType = ref.rawType;
+      if (ref.intBytes !== undefined) f.column.intBytes = ref.intBytes;
+      if (ref.maxLength !== undefined) f.column.maxLength = ref.maxLength;
+    }
+    f.t.foreignKeys.push({ columns: [f.column.name], refTable: tableOf(f.target), refColumns: [f.refColumn] });
+  }
+  return tables.map(normalizeTable);
+}
+
+/* ------------------------------------------------------------------ Rails */
+
+const RAILS_TYPES: Record<string, string> = {
+  string: "varchar",
+  text: "text",
+  integer: "integer",
+  bigint: "bigint",
+  float: "double precision",
+  decimal: "decimal",
+  numeric: "numeric",
+  boolean: "boolean",
+  date: "date",
+  datetime: "timestamp",
+  timestamp: "timestamp",
+  timestamptz: "timestamp",
+  time: "time",
+  json: "json",
+  jsonb: "jsonb",
+  hstore: "json",
+  uuid: "uuid",
+  binary: "bytea",
+  blob: "bytea",
+  inet: "inet",
+  cidr: "cidr",
+  macaddr: "macaddr",
+  citext: "citext",
+  interval: "interval",
+  primary_key: "bigserial",
+};
+
+/** A Ruby string or symbol literal's value: "x", 'x' or :x. */
+export function rubyStr(s: string | undefined): string | undefined {
+  if (s === undefined) return undefined;
+  const t = s.trim();
+  const sym = /^:(\w+)$/.exec(t);
+  return sym ? sym[1] : unquote(t);
+}
+
+/** Ruby keyword arguments (`null: false, limit: 120`) and positional ones. */
+export function rubyArgs(text: string): { pos: string[]; kw: Record<string, string> } {
+  const pos: string[] = [];
+  const kw: Record<string, string> = {};
+  for (const a of splitArgs(text)) {
+    const m = /^(?::(\w+)\s*=>|(\w+):(?!:))\s*([\s\S]*)$/.exec(a);
+    if (m) kw[m[1] ?? m[2]!] = m[3]!.trim();
+    else pos.push(a);
+  }
+  return { pos, kw };
+}
+
+const plural = (s: string) => (/(s|x|ch|sh)$/.test(s) ? `${s}es` : /[^aeiou]y$/.test(s) ? `${s.slice(0, -1)}ies` : `${s}s`);
+const singularOf = (s: string) => s.replace(/ies$/, "y").replace(/(ses|xes|ches|shes)$/, (m) => m.slice(0, -2)).replace(/s$/, "");
+
+/** Rails db/schema.rb (and create_table blocks in migrations). */
+export function parseRailsSchema(src: string): TableModel[] {
+  const lines = src
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.replace(/^\s*#.*$/, "").replace(/\s+#\s.*$/, ""));
+  const code = lines.join("\n");
+  const enums = new Map<string, string[]>();
+  for (const m of code.matchAll(/^\s*create_enum\s+(['"]|:)(\w+)['"]?\s*,\s*(\[[^\]]*\])/gm)) enums.set(m[2]!, stringsIn(m[3]!));
+  const tables = new Map<string, TableModel>();
+  const blocks = [...code.matchAll(/^([ \t]*)create_table\s+(?:(['"])([\w.]+)\2|:(\w+))\s*(,[^\n]*?)?\s*do\s*\|(\w+)\|[^\n]*$/gm)];
+  for (const m of blocks) {
+    const name = (m[3] ?? m[4]!).split(".").pop()!;
+    const opts = rubyArgs((m[5] ?? "").replace(/^,/, "")).kw;
+    const tv = m[6]!;
+    const start = m.index! + m[0].length;
+    const endRe = new RegExp(`^${m[1]}end\\b`, "m");
+    const rest = code.slice(start);
+    const endAt = endRe.exec(rest)?.index ?? rest.length;
+    const body = rest.slice(0, endAt);
+    const t: TableModel = { name, columns: [], primaryKey: [], foreignKeys: [], uniques: [], checks: [] };
+    const pk = opts.primary_key;
+    if (pk?.startsWith("[")) t.primaryKey = stringsIn(pk).length ? stringsIn(pk) : [...pk.matchAll(/:(\w+)/g)].map((x) => x[1]!);
+    else if (opts.id !== "false") {
+      const idType = rubyStr(opts.id) ?? "bigint";
+      const c = col(rubyStr(pk) ?? "id", idType);
+      applyMapped(c, mapSqlType(RAILS_TYPES[idType] ?? idType));
+      if (c.type === "integer") c.autoIncrement = true;
+      c.primaryKey = true;
+      c.nullable = false;
+      if (c.type === "uuid") c.defaultValue = "gen_random_uuid()";
+      t.columns.push(c);
+    }
+    // Join continuation lines (a trailing comma) so each statement is one line.
+    const stmts = body.replace(/,\s*\n\s*/g, ", ").split("\n");
+    for (const line of stmts) {
+      const lm = new RegExp(`^\\s*${tv}\\.(\\w+)\\b\\s*(.*)$`).exec(line);
+      if (!lm) continue;
+      railsColumn(t, lm[1]!, lm[2]!.replace(/^\(|\)$/g, ""), enums);
+    }
+    const prev = tables.get(name);
+    if (prev) for (const c of t.columns) if (!prev.columns.some((p) => p.name === c.name)) prev.columns.push(c);
+    tables.set(name, prev ?? t);
+  }
+  for (const m of code.matchAll(/^\s*add_foreign_key\s+(.*)$/gm)) {
+    const { pos, kw } = rubyArgs(m[1]!.replace(/^\(|\)$/g, ""));
+    const from = rubyStr(pos[0]);
+    const to = rubyStr(pos[1]);
+    const t = from ? tables.get(from) : undefined;
+    if (!t || !to) continue;
+    t.foreignKeys.push({ columns: [rubyStr(kw.column) ?? `${singularOf(to)}_id`], refTable: to, refColumns: [rubyStr(kw.primary_key) ?? "id"] });
+  }
+  return [...tables.values()].map(normalizeTable);
+}
+
+function railsColumn(t: TableModel, fn: string, args: string, enums: Map<string, string[]>): void {
+  const { pos, kw } = rubyArgs(args);
+  const nullable = kw.null !== "false";
+  const add = (name: string, type: string, extra: Partial<ColumnModel> = {}) => {
+    const sql = RAILS_TYPES[type] ?? type;
+    let targs: string[] = [];
+    if (sql === "varchar" && numOf(kw.limit)) targs = [kw.limit!];
+    if ((sql === "decimal" || sql === "numeric") && numOf(kw.precision)) targs = [kw.precision!, ...(numOf(kw.scale) ? [kw.scale!] : [])];
+    let base = sql;
+    if (sql === "integer" && kw.limit === "8") base = "bigint";
+    if (sql === "integer" && (kw.limit === "2" || kw.limit === "1")) base = "smallint";
+    const c = col(name, targs.length ? `${base}(${targs.join(",")})` : base);
+    applyMapped(c, mapSqlType(base, targs));
+    if (base === "bigserial") {
+      c.primaryKey = true;
+      c.autoIncrement = true;
+    }
+    c.nullable = nullable;
+    if (kw.default !== undefined && !kw.default.startsWith("->")) c.defaultValue = rubyStr(kw.default) ?? kw.default;
+    Object.assign(c, extra);
+    if (!t.columns.some((x) => x.name === name)) t.columns.push(c);
+    return c;
+  };
+  switch (fn) {
+    case "index": {
+      if (kw.unique !== "true") return;
+      const first = pos[0]?.trim() ?? "";
+      const names = first.startsWith("[") ? stringsIn(first).concat([...first.matchAll(/:(\w+)/g)].map((x) => x[1]!)) : [rubyStr(first)].filter((x): x is string => !!x);
+      if (names.length) t.uniques.push(names);
+      return;
+    }
+    case "check_constraint": {
+      const expr = rubyStr(pos[0]);
+      if (expr) t.checks.push(expr);
+      return;
+    }
+    case "timestamps":
+      add("created_at", "datetime").nullable = kw.null === "true";
+      add("updated_at", "datetime").nullable = kw.null === "true";
+      return;
+    case "references":
+    case "belongs_to": {
+      const name = rubyStr(pos[0]);
+      if (!name) return;
+      if (kw.polymorphic === "true") add(`${name}_type`, "string");
+      const c = add(`${name}_id`, rubyStr(kw.type) ?? "bigint");
+      if (kw.foreign_key && kw.foreign_key !== "false") {
+        const to = /to_table:\s*:?['"]?(\w+)/.exec(kw.foreign_key)?.[1] ?? plural(name);
+        t.foreignKeys.push({ columns: [c.name], refTable: to, refColumns: ["id"] });
+      }
+      if (kw.index && /unique:\s*true/.test(kw.index)) c.unique = true;
+      return;
+    }
+    case "enum": {
+      const name = rubyStr(pos[0]);
+      if (!name) return;
+      const c = add(name, "varchar");
+      const values = enums.get(rubyStr(kw.enum_type) ?? "");
+      if (values?.length) {
+        c.type = "enum";
+        c.enumValues = values;
+        c.rawType = rubyStr(kw.enum_type)!;
+      }
+      return;
+    }
+    default: {
+      if (!RAILS_TYPES[fn]) return;
+      for (const p of pos) {
+        const name = rubyStr(p);
+        if (name) add(name, fn);
+      }
     }
   }
 }

@@ -47,6 +47,7 @@ export function buildProgram(): Command {
     .option("--code <dir>", "Also read application code for validation rules (Pro and Max)")
     .option("--rules <file>", "Rules file to read and update", "ghostrow.rules.yaml")
     .option("--seed <n>", "Random seed. The same seed gives the same output")
+    .option("--locale <tag>", "Names, cities, streets, phones and postcodes for: en-US (default), en-GB, en-LK, si-LK, ta-LK, en-IN, de-DE")
     .option("--no-model", "Don't use the installed on-device models for this run (rule engine only)")
     .option("-q, --quiet", "Less output")
     .option("--json", "Machine-readable output");
@@ -130,6 +131,7 @@ function resolveContext(globals: Record<string, unknown>): RunContext {
     codeDir: typeof globals.code === "string" ? globals.code : undefined,
     rules: typeof globals.rules === "string" ? globals.rules : "ghostrow.rules.yaml",
     seed: seedValue,
+    ...(typeof globals.locale === "string" ? { locale: globals.locale } : {}),
     quiet: Boolean(globals.quiet),
     json: Boolean(globals.json),
     noModel: globals.model === false,

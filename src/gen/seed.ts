@@ -1,7 +1,8 @@
 import { constraintUnsatisfied } from "../cli/errors.js";
 import { findColumn, type ColumnModel, type SchemaModel, type TableModel } from "../connect/types.js";
 import { evaluate, planChecks, type CheckPlan, type ColumnLimits, type Comparison, type Expr } from "../engine/checks.js";
-import { fitValue, rawValue, round } from "../engine/domains.js";
+import { fitValue, localeData, rawValue, round } from "../engine/domains.js";
+import type { LocaleData } from "../engine/data.js";
 import { columnPlan, type InferredColumn, type Plan } from "../engine/infer.js";
 import type { MeaningId } from "../engine/meanings.js";
 import { Rng } from "../engine/prng.js";
@@ -136,6 +137,8 @@ interface TableCtx {
   copies: Extract<Rule, { kind: "copy" }>[];
   /** Generation order of columns: names before emails, earlier dates before later ones. */
   columnOrder: ColumnModel[];
+  /** The plan's locale pack, if any. */
+  locale?: LocaleData;
 }
 
 const PRIORITY: Partial<Record<MeaningId, number>> = { first_name: 0, last_name: 0, full_name: 1, company: 1, city: 2, country: 2, country_code: 2, region: 3 };
@@ -158,6 +161,7 @@ function tableCtx(plan: Plan, table: TableModel): TableCtx {
     uniques: tableRules.filter((r): r is Extract<Rule, { kind: "unique" }> => r.kind === "unique").map((r) => r.columns),
     products: tableRules.filter((r): r is Extract<Rule, { kind: "product" }> => r.kind === "product"),
     copies: tableRules.filter((r): r is Extract<Rule, { kind: "copy" }> => r.kind === "copy"),
+    ...(localeData(plan.locale) ? { locale: localeData(plan.locale)! } : {}),
     columnOrder,
   };
 }
@@ -381,7 +385,7 @@ function makeRow(
         continue;
       }
     }
-    const vctx = { rng, col, table: table.name, ordinal: i + attempt * 1_000_003, ...(limits ? { limits } : {}), ...(inf?.values ? { values: inf.values } : {}), row };
+    const vctx = { rng, col, table: table.name, ordinal: i + attempt * 1_000_003, ...(limits ? { limits } : {}), ...(inf?.values ? { values: inf.values } : {}), row, ...(ctx.locale ? { locale: ctx.locale } : {}) };
     const fromPattern = inf?.pattern && (col.type === "text" || col.type === "enum") ? sampleRegex(inf.pattern, rng) : null;
     let v = fitValue(fromPattern ?? rawValue(meaning, vctx), vctx);
     // Unique text that collided on an earlier attempt: make it unique with the row number.
@@ -439,7 +443,7 @@ function isoFromMs(ms: number, col: ColumnModel): string {
 /** Twin: a value that follows the measured profile, or undefined to use the normal model. */
 function profiled(cp: ColumnProfile, col: ColumnModel, rng: Rng, meaning: MeaningId, i: number, attempt: number, ctx: TableCtx, limits: ColumnLimits | undefined, inf: InferredColumn | undefined, row: Row): unknown {
   if (col.nullable && !col.unique && rng.chance(cp.nullRate)) return null;
-  const vctx = { rng, col, table: ctx.table.name, ordinal: i + attempt * 1_000_003, ...(limits ? { limits } : {}), ...(inf?.values ? { values: inf.values } : {}), row };
+  const vctx = { rng, col, table: ctx.table.name, ordinal: i + attempt * 1_000_003, ...(limits ? { limits } : {}), ...(inf?.values ? { values: inf.values } : {}), row, ...(ctx.locale ? { locale: ctx.locale } : {}) };
   if (cp.categories?.length && !col.unique) {
     let x = rng.float();
     for (const c of cp.categories) {
